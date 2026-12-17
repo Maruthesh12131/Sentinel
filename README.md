@@ -21,13 +21,13 @@ The executable JAR is written to `target/sentinel.jar`. The engine uses the JDK 
 ## Usage
 
 ```sh
-./sentinel-git /path/to/trusted-repository baseline-ref modified-ref --trust-build
+python3 sentinel-git /path/to/trusted-repository baseline-ref modified-ref --trust-build
 ```
 
 Use commit hashes, tags or other Git commit references. JSON is written to stdout and progress or errors to stderr. To save a report, redirect stdout to a file outside the repository.
 
 ```sh
-./sentinel-git /path/to/trusted-repository HEAD~1 HEAD --trust-build --offline > /tmp/impact.json
+python3 sentinel-git /path/to/trusted-repository HEAD~1 HEAD --trust-build --offline > /tmp/impact.json
 ```
 
 `--offline` uses Maven's local cache. The runner creates detached temporary Git worktrees, resolves dependencies and compiles both revisions without running tests, then removes its worktrees. It leaves the target working tree unchanged, although Git worktree metadata and the Maven cache are used.
