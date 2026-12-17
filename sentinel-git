@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Run the unified Sentinel analyzer against two commits in a trusted local repository."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+
+class RunnerError(Exception):
+    pass
+
+
+def run(command, *, cwd=None, env=None, label, check=True):
+    try:
+        result = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True)
+    except OSError as error:
+        raise RunnerError(f"{label}: {error}") from error
+    if check and result.returncode:
+        detail = (result.stdout + "\n" + result.stderr).strip().splitlines()[-35:]
+        raise RunnerError(f"{label} failed (exit {result.returncode})\n" + "\n".join(detail))
+    return result
+
+
+def git(repo, *args, check=True, label="Git"):
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
+    return run(["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+                "-c", "submodule.recurse=false", "-C", str(repo), *map(str, args)],
+               env=env, label=label, check=check)
+
+
+def commit(repo, ref, label):
+    result = git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}", check=False)
+    value = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
+        raise RunnerError(f"Invalid {label} commit reference: {ref!r}")
+    return value
+
+
+def local_name(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def validate_project(root, label):
+    pom = root / "pom.xml"
+    source = root / "src/main/java"
+    for path in (pom, source):
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise RunnerError(f"{label}: project path escapes the isolated worktree: {path}")
+    if not pom.is_file():
+        raise RunnerError(f"{label}: missing Maven project pom.xml at repository root")
+    try:
+        project = ET.parse(pom).getroot()
+    except (ET.ParseError, OSError) as error:
+        raise RunnerError(f"{label}: invalid pom.xml: {error}") from error
+    if local_name(project.tag) != "project":
+        raise RunnerError(f"{label}: pom.xml is not a Maven project")
+    if any(local_name(e.tag) == "modules" and len(e) for e in project.iter()):
+        raise RunnerError(f"{label}: multi-module Maven projects are unsupported")
+    for element in project.iter():
+        if local_name(element.tag) == "sourceDirectory":
+            value = (element.text or "").strip()
+            if value not in ("src/main/java", "${project.basedir}/src/main/java"):
+                raise RunnerError(f"{label}: custom Maven sourceDirectory is unsupported: {value}")
+    if not source.is_dir() or not any(source.rglob("*.java")):
+        raise RunnerError(f"{label}: missing Java sources under src/main/java")
+    return source
+
+
+def prepare_maven(root, output, label, offline):
+    output.mkdir()
+    classpath, dependencies = output / "classpath.txt", output / "dependencies.txt"
+    command = ["mvn", "-B", "-ntp", "-q", "-Dstyle.color=never"]
+    if offline:
+        command.append("-o")
+    command += ["-f", str(root / "pom.xml")]
+    run([*command, "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath",
+         "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:list",
+         "-Dmdep.outputFile=" + str(classpath), "-DoutputFile=" + str(dependencies)],
+        cwd=root, label=f"{label} Maven dependency resolution")
+    if not classpath.is_file():
+        # Maven may omit the classpath file for a project with no dependencies.
+        classpath.write_text("")
+    if not dependencies.is_file():
+        raise RunnerError(f"{label}: Maven did not produce a dependency list")
+    run([*command, "-DskipTests", "compile"], cwd=root, label=f"{label} Maven compilation")
+    return classpath.read_text().strip(), dependencies
+
+
+def registered_worktrees(repo):
+    listing = git(repo, "worktree", "list", "--porcelain", "-z", label="List Git worktrees").stdout
+    return {Path(field[9:]).resolve() for field in listing.split("\0") if field.startswith("worktree ")}
+
+
+def analyze(repo, baseline, modified, offline):
+    scratch = Path(tempfile.mkdtemp(prefix="sentinel-git-")).resolve()
+    trees = [scratch / "baseline", scratch / "modified"]
+    try:
+        for tree, revision, label in zip(trees, (baseline, modified), ("baseline", "modified")):
+            print(f"Preparing {label} worktree at {revision}", file=sys.stderr)
+            git(repo, "worktree", "add", "--detach", str(tree), revision, label=f"Create {label} worktree")
+        for tree, label in zip(trees, ("baseline", "modified")):
+            validate_project(tree, label)
+        jar = Path(__file__).resolve().parent / "target/sentinel.jar"
+        if not jar.is_file():
+            raise RunnerError("Sentinel JAR not found; build it with mvn package")
+        left_cp, left_deps = prepare_maven(trees[0], scratch / "baseline-build", "baseline", offline)
+        right_cp, right_deps = prepare_maven(trees[1], scratch / "modified-build", "modified", offline)
+        result = run(["java", "-jar", str(jar),
+                      *map(str, trees), left_cp, right_cp, str(left_deps), str(right_deps)],
+                     label="Unified analysis")
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            raise RunnerError(f"Unified analyzer returned invalid JSON: {error}") from error
+    finally:
+        # Only remove worktrees registered at paths created inside our private temporary directory.
+        cleanup_errors = []
+        try:
+            registered = registered_worktrees(repo)
+            for tree in trees:
+                if tree in registered:
+                    try:
+                        git(repo, "worktree", "remove", "--force", str(tree), label=f"Remove {tree.name} worktree")
+                    except RunnerError as error:
+                        cleanup_errors.append(str(error))
+        except RunnerError as error:
+            cleanup_errors.append(str(error))
+        if not cleanup_errors:
+            try:
+                shutil.rmtree(scratch)
+            except OSError as error:
+                cleanup_errors.append(str(error))
+        if cleanup_errors:
+            message = f"Cleanup failed; inspect {scratch} and git worktree list. " + "; ".join(cleanup_errors)
+            if sys.exc_info()[0] is None:
+                raise RunnerError(message)
+            print(message, file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repository", type=Path, help="local Git working repository")
+    parser.add_argument("baseline", help="baseline commit reference")
+    parser.add_argument("modified", help="modified commit reference")
+    parser.add_argument("--trust-build", action="store_true",
+                        help="confirm the repository and its Maven build code are trusted to execute")
+    parser.add_argument("--offline", action="store_true", help="run Maven offline using its local cache")
+    args = parser.parse_args()
+    if not args.trust_build:
+        parser.error("--trust-build is required because Maven can execute project-controlled code")
+    for tool in ("git", "mvn", "java", "javac"):
+        if not shutil.which(tool):
+            raise RunnerError(f"Required executable not found: {tool}")
+    path = args.repository.resolve()
+    if not path.is_dir():
+        raise RunnerError(f"Local repository directory does not exist: {path}")
+    result = git(path, "rev-parse", "--show-toplevel", check=False)
+    if result.returncode:
+        raise RunnerError(f"Not a local Git working repository: {path}")
+    repo = Path(result.stdout.strip()).resolve()
+    baseline = commit(repo, args.baseline, "baseline")
+    modified = commit(repo, args.modified, "modified")
+    changes = analyze(repo, baseline, modified, args.offline)
+    print(json.dumps({"repository": str(repo), "baselineCommit": baseline,
+                      "modifiedCommit": modified, "changes": changes}, indent=2))
+
+
+if __name__ == "__main__":
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGHUP, interrupted)
+    try:
+        main()
+    except RunnerError as error:
+        print(f"sentinel-git: {error}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("sentinel-git: interrupted", file=sys.stderr)
+        sys.exit(130)
